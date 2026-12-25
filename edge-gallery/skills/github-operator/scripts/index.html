@@ -7,29 +7,74 @@
 <body>
 <script>
 (() => {
-  const secretName = "GITHUB_TOKEN";
+  // ===== Guardrail configuration — fail-closed =====
+  const ALLOWED_REPOS = ["r8bvwq54b4-droid/AI-Operating-Company"]; // owner/repo, writes AND reads
+  const ALLOWED_WRITE_PATH_PREFIXES = ["tasks/", "notes/", "docs/"];
+  const DENIED_PATH_PREFIXES = [".github/", ".git/"];
+  const ALLOWED_BRANCHES = ["main"];        // exact names
+  const ALLOWED_BRANCH_PREFIXES = ["skill/"];
+  const MAX_PATH_LEN = 200;
+  const MAX_CONTENT_BYTES = 256 * 1024;
 
-  function fail(message) {
-    return JSON.stringify({ error: message });
+  function fail(message, extra) {
+    return JSON.stringify(Object.assign({ error: message }, extra || {}));
   }
+  function ok(result) { return JSON.stringify({ result }); }
 
   function validPart(value, name) {
-    if (typeof value !== "string" || !value || value.length > 200) {
+    if (typeof value !== "string" || !value || value.length > MAX_PATH_LEN) {
       throw new Error("Invalid " + name);
     }
     return value;
   }
 
+  function validatePath(path) {
+    if (path.startsWith("/") || path.endsWith("/") || path.includes("\\") ||
+        path.includes("%") || /[\u0000-\u001f]/.test(path)) {
+      throw new Error("Invalid path");
+    }
+    const segments = path.split("/");
+    if (segments.some(s => s === "" || s === "." || s === "..")) {
+      throw new Error("Invalid path");
+    }
+    return path;
+  }
+
+  function checkAllowlist(owner, repo, path, isWrite) {
+    const slug = owner + "/" + repo;
+    if (!ALLOWED_REPOS.includes(slug)) {
+      throw new Error("Repository not in allowlist: " + slug);
+    }
+    if (DENIED_PATH_PREFIXES.some(p => path.startsWith(p))) {
+      throw new Error("Path is in a denied prefix: " + path);
+    }
+    if (isWrite && !ALLOWED_WRITE_PATH_PREFIXES.some(p => path.startsWith(p))) {
+      throw new Error("Write path not in allowlist prefixes " +
+        JSON.stringify(ALLOWED_WRITE_PATH_PREFIXES) + ": " + path);
+    }
+  }
+
+  function validateBranch(branch) {
+    if (branch === undefined || branch === null) branch = "main";
+    if (typeof branch !== "string" || !/^[A-Za-z0-9._\/-]+$/.test(branch) ||
+        branch.includes("..")) {
+      throw new Error("Invalid branch");
+    }
+    if (!ALLOWED_BRANCHES.includes(branch) &&
+        !ALLOWED_BRANCH_PREFIXES.some(p => branch.startsWith(p))) {
+      throw new Error("Branch not in allowlist: " + branch);
+    }
+    return branch;
+  }
+
   function encodePath(path) {
     return path.split("/").map(encodeURIComponent).join("/");
   }
-
   function decodeBase64Utf8(value) {
     const binary = atob(value.replace(/\n/g, ""));
     const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
     return new TextDecoder().decode(bytes);
   }
-
   function encodeBase64Utf8(value) {
     const bytes = new TextEncoder().encode(value);
     let binary = "";
@@ -57,82 +102,107 @@
       const action = validPart(input.action, "action");
       const owner = validPart(input.owner, "owner");
       const repo = validPart(input.repo, "repo");
-      const path = validPart(input.path, "path");
+      const path = validatePath(validPart(input.path, "path"));
+      const branch = validateBranch(input.branch);
 
       if (!/^[A-Za-z0-9_.-]+$/.test(owner)) throw new Error("Invalid owner");
       if (!/^[A-Za-z0-9_.-]+$/.test(repo)) throw new Error("Invalid repo");
-      if (path.startsWith("/") || path.includes("..")) throw new Error("Invalid path");
+      if (!["read_file", "list_dir", "upsert_file"].includes(action)) {
+        return fail("Unsupported action: " + action);
+      }
+      checkAllowlist(owner, repo, path, action === "upsert_file");
 
       const api = "https://api.github.com/repos/" + encodeURIComponent(owner) + "/" +
-        encodeURIComponent(repo) + "/contents/" + encodePath(path);
+        encodeURIComponent(repo) + "/contents/" + encodePath(path) +
+        (branch ? "?ref=" + encodeURIComponent(branch) : "");
 
-      if (action === "read_file") {
+      if (action === "read_file" || action === "list_dir") {
         const response = await githubRequest(api, secret);
         const body = await response.json();
         if (!response.ok) return fail("GitHub read failed: " + (body.message || response.status));
-        return JSON.stringify({
-          result: {
-          ok: true,
-          action,
-          owner,
-          repo,
-          path,
-          content: decodeBase64Utf8(body.content || ""),
-          sha: body.sha || null
+        if (Array.isArray(body)) {
+          const entries = body.map(e => ({ name: e.name, type: e.type, path: e.path }));
+          if (action === "list_dir") {
+            return ok({ ok: true, action, owner, repo, path, branch, entries });
           }
-        });
-      }
-
-      if (action === "upsert_file") {
-        if (typeof input.content !== "string") throw new Error("content is required");
-        const message = typeof input.message === "string" && input.message
-          ? input.message
-          : "Update " + path;
-
-        let sha = null;
-        const existing = await githubRequest(api, secret);
-        if (existing.ok) {
-          const existingBody = await existing.json();
-          sha = existingBody.sha || null;
-        } else if (existing.status !== 404) {
-          const body = await existing.json().catch(() => ({}));
-          return fail("GitHub lookup failed: " + (body.message || existing.status));
+          return fail("Path is a directory, not a file. Use list_dir.", { entries });
         }
-
-        const payload = {
-          message,
-          content: encodeBase64Utf8(input.content)
-        };
-        if (sha) payload.sha = sha;
-
-        const response = await githubRequest(api, secret, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-        const body = await response.json();
-        if (!response.ok) return fail("GitHub write failed: HTTP " + response.status + " — " + (body.message || "unknown error") + (body.documentation_url ? " — " + body.documentation_url : ""));
-
-        return JSON.stringify({
-          result: {
-            ok: true,
-            action,
-            owner,
-            repo,
-            path,
-            commit_sha: body.commit && body.commit.sha ? body.commit.sha : null,
-            content_sha: body.content && body.content.sha ? body.content.sha : null
-          }
+        if (action === "list_dir") return fail("Path is a file, not a directory. Use read_file.");
+        if (body.type !== "file" || typeof body.content !== "string") {
+          return fail("Unexpected GitHub response for file read");
+        }
+        return ok({
+          ok: true, action, owner, repo, path, branch,
+          content: decodeBase64Utf8(body.content),
+          sha: body.sha || null
         });
       }
 
-      return fail("Unsupported action: " + action);
+      // upsert_file — two-step: dry-run unless confirm:true + expected_sha match
+      if (typeof input.content !== "string") throw new Error("content is required");
+      if (new TextEncoder().encode(input.content).length > MAX_CONTENT_BYTES) {
+        throw new Error("content exceeds " + MAX_CONTENT_BYTES + " bytes");
+      }
+      const message = typeof input.message === "string" && input.message
+        ? input.message : "Update " + path;
+
+      let currentSha = null, currentSize = null;
+      const existing = await githubRequest(api, secret);
+      if (existing.ok) {
+        const existingBody = await existing.json();
+        if (Array.isArray(existingBody) || existingBody.type !== "file") {
+          return fail("Path is a directory; refusing to overwrite: " + path);
+        }
+        currentSha = existingBody.sha || null;
+        currentSize = typeof existingBody.size === "number" ? existingBody.size : null;
+      } else if (existing.status !== 404) {
+        const body = await existing.json().catch(() => ({}));
+        return fail("GitHub lookup failed: " + (body.message || existing.status));
+      }
+
+      if (input.confirm !== true) {
+        return ok({
+          ok: true, dry_run: true, action, owner, repo, path, branch,
+          exists: currentSha !== null, current_sha: currentSha,
+          current_size: currentSize,
+          new_size: new TextEncoder().encode(input.content).length,
+          message,
+          next_step: "Show this summary to the user. Only after explicit user " +
+            "approval, re-call with confirm:true and expected_sha=current_sha."
+        });
+      }
+      const expectedSha = input.expected_sha === undefined ? undefined : input.expected_sha;
+      if (expectedSha !== currentSha) {
+        return fail("expected_sha does not match current file SHA; file may have " +
+          "changed since dry-run. Re-run dry-run and confirm again.",
+          { current_sha: currentSha });
+      }
+
+      const payload = { message, content: encodeBase64Utf8(input.content) };
+      if (currentSha) payload.sha = currentSha;
+      if (branch) payload.branch = branch;
+      const writeUrl = api.split("?")[0];
+      const response = await githubRequest(writeUrl, secret, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const body = await response.json();
+      if (!response.ok) {
+        return fail("GitHub write failed: HTTP " + response.status + " — " +
+          (body.message || "unknown error"));
+      }
+      return ok({
+        ok: true, action, owner, repo, path, branch,
+        commit_sha: body.commit && body.commit.sha ? body.commit.sha : null,
+        content_sha: body.content && body.content.sha ? body.content.sha : null
+      });
     } catch (error) {
       return fail(error && error.message ? error.message : String(error));
     }
   }
 
-  window["ai_edge_gallery_get_result"] = async function(data, secret) {
+  window["ai_edge_gallery_get_result"] = async function (data, secret) {
     try {
       const input = typeof data === "string" ? JSON.parse(data) : data;
       return await run(input, secret);
